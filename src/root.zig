@@ -5,8 +5,7 @@ const std = @import("std");
 
 pub const List = std.ArrayListUnmanaged(u8);
 
-/// Format a Unix epoch (seconds, UTC) as `YYYY-MM-DDTHH:MM:SSZ` — the exact
-/// shape produced by Python's `datetime.now(timezone.utc).strftime`.
+/// Format a Unix epoch (seconds, UTC) as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn formatIsoTimestamp(buf: *[20]u8, epoch_secs: i64) []const u8 {
     const es: u64 = @intCast(epoch_secs);
     const epoch: std.time.epoch.EpochSeconds = .{ .secs = es };
@@ -27,7 +26,7 @@ pub fn formatIsoTimestamp(buf: *[20]u8, epoch_secs: i64) []const u8 {
 
 /// Append `s` to `list` as a JSON string literal (including surrounding
 /// quotes), escaping per RFC 8259. Non-ASCII bytes are emitted verbatim as
-/// valid UTF-8 — this stays interoperable with Python's json.loads.
+/// valid UTF-8.
 pub fn appendJsonString(list: *List, gpa: std.mem.Allocator, s: []const u8) !void {
     try list.append(gpa, '"');
     for (s) |c| {
@@ -53,8 +52,8 @@ pub fn appendJsonString(list: *List, gpa: std.mem.Allocator, s: []const u8) !voi
     try list.append(gpa, '"');
 }
 
-/// Build a single JSONL note entry (no trailing newline). Key order matches
-/// the Python writer: timestamp, type, note, operator, [tag].
+/// Build a single JSONL note entry (no trailing newline). Key order:
+/// timestamp, type, note, operator, [tag].
 pub fn buildNoteEntry(
     list: *List,
     gpa: std.mem.Allocator,
