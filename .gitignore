@@ -1,0 +1,7 @@
+.DS_Store
+zig-out/
+zig-pkg/
+.zig-cache/
+CLAUDE.md
+AGENTS.md
+
