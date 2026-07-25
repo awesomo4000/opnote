@@ -14,10 +14,14 @@ const DEFAULT_FILE = "ops.log";
 const HELP =
     \\Usage: opnote [OPTIONS] [MESSAGE]...
     \\       opnote init [OPTIONS]
+    \\       opnote merge [OPTIONS] FILE...
     \\
     \\  Log an operator note to ops.log in the current directory.
     \\
     \\  Run 'opnote init' once to create ops.log, then append notes.
+    \\
+    \\  'opnote merge' combines several log files into one, sorted by
+    \\  timestamp, writing to stdout (or -o FILE, backing up FILE first).
     \\
     \\  Examples:
     \\    opnote init
@@ -27,6 +31,8 @@ const HELP =
     \\    opnote --view
     \\    opnote --view -n 50
     \\    opnote -C ../project -t deploy note from another directory
+    \\    opnote merge a/ops.log b/ops.log -o ops.log
+    \\    find . -name ops.log | xargs opnote merge
     \\
     \\Options:
     \\  -t, --tag TEXT       Category tag (e.g. deploy, bug, todo)
@@ -34,6 +40,7 @@ const HELP =
     \\  -n, --count INTEGER  Number of entries to show (with --view)
     \\  -f, --file PATH      ops.log file to use (default: ./ops.log)
     \\  -C, --directory DIR  Operate in DIR instead of the current directory
+    \\  -o, --output PATH    Write merged log to PATH (with merge; default: stdout)
     \\  --help               Show this message and exit.
     \\
 ;
@@ -44,6 +51,7 @@ const Args = struct {
     count: i64 = 20,
     file: ?[]const u8 = null,
     directory: ?[]const u8 = null,
+    output: ?[]const u8 = null,
     help: bool = false,
     message: std.ArrayListUnmanaged([]const u8) = .empty,
 };
@@ -70,6 +78,16 @@ pub fn main(init: std.process.Init) !void {
         const path = try resolveTarget(io, arena, args);
         try initLog(io, arena, path, init.environ_map);
         return;
+    }
+
+    if (args.message.items.len >= 1 and std.mem.eql(u8, args.message.items[0], "merge")) {
+        try mergeCmd(io, arena, args);
+        return;
+    }
+
+    if (args.output != null) {
+        try stderr(io, "Error: -o/--output is only valid with 'merge'\n");
+        std.process.exit(2);
     }
 
     if (args.view) {
@@ -145,10 +163,102 @@ fn writeNote(io: Io, arena: std.mem.Allocator, path: []const u8, args: Args, env
     try stdout(io, out);
 }
 
+const MAX_LOG_BYTES = 64 * 1024 * 1024;
+
+/// Merge the log files given as positional arguments: all inputs are read
+/// fully first, entries are stably sorted by timestamp, and the result goes
+/// to stdout — or to `-o FILE`, backing up an existing FILE before it is
+/// replaced atomically. Non-entry lines travel with the entry above them.
+fn mergeCmd(io: Io, arena: std.mem.Allocator, args: Args) !void {
+    if (args.file != null) {
+        try stderr(io, "Error: 'merge' takes log files as arguments; -f is not supported\n");
+        std.process.exit(2);
+    }
+    const inputs = args.message.items[1..];
+    if (inputs.len == 0) {
+        try stderr(io, "Usage: opnote merge FILE [FILE...]\n");
+        std.process.exit(2);
+    }
+
+    const contents = try arena.alloc([]const u8, inputs.len);
+    for (inputs, 0..) |in, idx| {
+        const path = try underDir(arena, args.directory, in);
+        contents[idx] = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(MAX_LOG_BYTES)) catch |err| switch (err) {
+            error.FileNotFound => {
+                try stderr(io, try std.fmt.allocPrint(arena, "Error: cannot read '{s}': no such file\n", .{path}));
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+    }
+
+    const result = try opnote.mergeContents(arena, contents);
+
+    var stats: opnote.List = .empty;
+    try appendFmt(&stats, arena, "{d} {s} from {d} {s}", .{
+        result.entries, plural(result.entries, "entry", "entries"), inputs.len, plural(inputs.len, "file", "files"),
+    });
+    if (result.duplicates > 0) {
+        try appendFmt(&stats, arena, ", {d} {s} removed", .{ result.duplicates, plural(result.duplicates, "duplicate", "duplicates") });
+    }
+    if (result.attached > 0) {
+        try appendFmt(&stats, arena, ", {d} non-entry {s} kept in place", .{ result.attached, plural(result.attached, "line", "lines") });
+    }
+
+    const out_arg = args.output orelse {
+        try stdout(io, result.output);
+        try stderr(io, try std.fmt.allocPrint(arena, "opnote merge: {s}\n", .{stats.items}));
+        return;
+    };
+
+    const out_path = try underDir(arena, args.directory, out_arg);
+    if (std.fs.path.dirnamePosix(out_path)) |dir| {
+        if (dir.len > 0 and !pathExists(io, dir)) {
+            try stderr(io, try std.fmt.allocPrint(arena,
+                \\Error: directory '{s}' does not exist
+                \\
+            , .{dir}));
+            std.process.exit(1);
+        }
+    }
+
+    // Never lose the previous output file: copy it aside before replacing.
+    // The inputs are already in memory, so `-o` may name one of them.
+    var backup: ?[]const u8 = null;
+    if (pathExists(io, out_path)) {
+        var ts_buf: [20]u8 = undefined;
+        const ts = opnote.formatIsoTimestamp(&ts_buf, Io.Clock.real.now(io).toSeconds());
+        const bak = try std.fmt.allocPrint(arena, "{s}.bak-{s}{s}{s}-{s}{s}{s}", .{
+            out_path, ts[0..4], ts[5..7], ts[8..10], ts[11..13], ts[14..16], ts[17..19],
+        });
+        const old = try Io.Dir.cwd().readFileAlloc(io, out_path, arena, .limited(MAX_LOG_BYTES));
+        const bfile = Io.Dir.cwd().createFile(io, bak, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                try stderr(io, try std.fmt.allocPrint(arena, "Error: backup '{s}' already exists; not overwriting\n", .{bak}));
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+        defer bfile.close(io);
+        try bfile.writeStreamingAll(io, old);
+        backup = bak;
+    }
+
+    var af = try Io.Dir.cwd().createFileAtomic(io, out_path, .{ .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, result.output);
+    try af.replace(io);
+
+    try stdout(io, try std.fmt.allocPrint(arena, "  Merged {s} into {s}\n", .{ stats.items, out_path }));
+    if (backup) |bak| {
+        try stdout(io, try std.fmt.allocPrint(arena, "  (previous {s} backed up to {s})\n", .{ out_path, bak }));
+    }
+}
+
 fn viewLog(io: Io, arena: std.mem.Allocator, path: []const u8, args: Args) !void {
     const count = args.count;
     const filter_tag = args.tag;
-    const data = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+    const data = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(MAX_LOG_BYTES)) catch |err| switch (err) {
         error.FileNotFound => return noLogError(io, arena, path, args),
         else => return err,
     };
@@ -255,6 +365,12 @@ fn parseArgs(arena: std.mem.Allocator, argv: []const []const u8, out: *Args) !vo
             out.directory = a["--directory=".len..];
         } else if (a.len > 2 and std.mem.startsWith(u8, a, "-C")) {
             out.directory = a[2..];
+        } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
+            out.output = try takeValue(argv, &i, a);
+        } else if (std.mem.startsWith(u8, a, "--output=")) {
+            out.output = a["--output=".len..];
+        } else if (a.len > 2 and std.mem.startsWith(u8, a, "-o")) {
+            out.output = a[2..];
         } else {
             try errLine("Error: No such option: {s}", .{a});
             return error.BadUsage;
@@ -317,6 +433,19 @@ fn resolveTarget(io: Io, arena: std.mem.Allocator, args: Args) ![]const u8 {
     }
 
     return path;
+}
+
+fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {
+    return if (n == 1) one else many;
+}
+
+/// Resolve `path` under `-C` when it is relative; absolute paths and paths
+/// with no `-C` pass through unchanged.
+fn underDir(arena: std.mem.Allocator, dir_opt: ?[]const u8, path: []const u8) ![]const u8 {
+    const dir = dir_opt orelse return path;
+    if (std.fs.path.isAbsolutePosix(path)) return path;
+    const sep: []const u8 = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ dir, sep, path });
 }
 
 // --- ops.log helpers ----------------------------------------------------
